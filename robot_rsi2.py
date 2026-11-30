@@ -13,6 +13,14 @@ Cum ruleaza o zi de bursa:
   2. la inchidere + 20 min verifica executiile, actualizeaza pozitiile si recalculeaza
      semnalul cu inchiderea oficiala, ca sa masuram cat difera live de test.
 
+Parcarea banilor nefolositi (din 30 nov 2026, ales de user): cand o felie de 10.000 USD nu e in
+SPY/QQQ (~88% din zile), sta in SGOV (titluri de stat americane 0-3 luni). In aceeasi trecere de la
+15:44: cumpararea indicelui vinde SGOV-ul feliei, vanzarea indicelui cumpara SGOV, iar o felie fara
+pozitie si fara parcare se parcheaza. Parcarea e un pas separat, dupa decizia pe indice, si nu o
+poate bloca. Alpaca paper NU simuleaza dividende, iar SGOV isi plateste dobanda lunar ca dividend,
+deci robotul calculeaza separat "dividendele teoretice" din datele de dividende Alpaca (ex-date in
+intervalul detinerii) si le jurnalizeaza in parcare.jsonl.
+
 Siguranta:
   - adresa de paper e scrisa aici, nu citita din configurare; daca .env indica alt cont,
     robotul se opreste inainte de orice ordin;
@@ -43,6 +51,7 @@ from analyst import NY                                   # noqa: E402
 URL_PAPER = "https://paper-api.alpaca.markets"           # fixat in cod, intentionat
 SIMBOLURI = ["SPY", "QQQ"]
 SUMA_PE_SIMBOL_USD = 10_000                               # ales de user pe 14 nov 2026
+PARCARE = "SGOV"                                          # ales de user pe 30 nov 2026
 RSI_PRAG = 10
 SMA_LUNG, SMA_SCURT = 200, 5
 DECIZIE_INAINTE = timedelta(minutes=16)                   # 15:44 ET
@@ -100,6 +109,32 @@ def cantitate(pret: float, suma: float = SUMA_PE_SIMBOL_USD) -> int:
     return int(suma // pret) if pret > 0 else 0
 
 
+def dividende_teoretice(dividende: list[dict], qty: float, zi_intrare: str, zi_iesire: str) -> float:
+    """Dividendele pe care le-ar fi primit un cont real. Cumparat la 15:44 in ziua X -> detinut la
+    inceputul zilei X+1; vandut in ziua Y -> inca detinut la inceputul zilei Y. Deci conteaza
+    ex-date in intervalul (zi_intrare, zi_iesire]."""
+    return round(sum(d["rate"] * qty for d in dividende if zi_intrare < d["ex_date"] <= zi_iesire), 2)
+
+
+def decizie_parcare(s: str, r: dict, stare: dict, zi: str) -> str | None:
+    """Ce face felia simbolului `s` cu banii nefolositi, dupa decizia pe indice `r` din aceeasi trecere:
+    "buy" (parcheaza in SGOV), "sell" (scoate din SGOV) sau None."""
+    if "eroare" in r or "alarma" in r or s in stare["in_asteptare_parcare"]:
+        return None
+    parcat = s in stare["parcare"]
+    asteptare = stare["in_asteptare"].get(s)
+    ordin_azi = asteptare["parte"] if asteptare and asteptare["zi"] == zi else None
+    if ordin_azi == "buy":
+        return "sell" if parcat else None
+    if ordin_azi == "sell":
+        return None if parcat else "buy"
+    if asteptare:                                           # ordin mai vechi pe indice, nelamurit
+        return None
+    if s not in stare["pozitii"] and not parcat:
+        return "buy"
+    return None
+
+
 # ---------------------------------------------------------------- brokerul (izolat, ca testele sa-l poata inlocui)
 
 class BrokerAlpaca:
@@ -145,6 +180,18 @@ class BrokerAlpaca:
                                   time_in_force=tif, client_order_id=cid)
         return {"id": o.id, "status": o.status, "tif": o.time_in_force}
 
+    def dividende(self, simbol: str, start: str, end: str) -> list[dict]:
+        """Dividendele in bani cu ex-date intre start si end (inclusiv), din datele Alpaca."""
+        params = {"symbols": simbol, "types": "cash_dividend", "start": start, "end": end, "limit": 1000}
+        rez = []
+        while True:
+            r = self.date.get("/v1/corporate-actions", params)
+            rez += [{"ex_date": d["ex_date"], "rate": float(d["rate"])}
+                    for d in (r.get("corporate_actions") or {}).get("cash_dividends", [])]
+            if not r.get("next_page_token"):
+                return rez
+            params["page_token"] = r["next_page_token"]
+
     def ordin(self, cid: str) -> dict | None:
         try:
             o = self.api.get_order_by_client_order_id(cid)
@@ -163,9 +210,12 @@ def _cale(nume: str) -> str:
 def citeste_stare() -> dict:
     try:
         with open(_cale("stare.json"), encoding="utf-8") as f:
-            return json.load(f)
+            stare = json.load(f)
     except (FileNotFoundError, json.JSONDecodeError):
-        return {"pozitii": {}, "in_asteptare": {}, "zile": {}}
+        stare = {"pozitii": {}, "in_asteptare": {}, "zile": {}}
+    stare.setdefault("parcare", {})                          # starile de dinainte de 30 nov 2026
+    stare.setdefault("in_asteptare_parcare", {})
+    return stare
 
 
 def scrie_stare(stare: dict) -> None:
@@ -189,6 +239,8 @@ def decide(broker, acum: datetime, inchidere: datetime, stare: dict) -> list[dic
     """Pasul 1: semnalul cu pretul curent si ordinele market `day`, trimise imediat."""
     zi = acum.date().isoformat()
     rezultate = []
+    stare.setdefault("parcare", {})
+    stare.setdefault("in_asteptare_parcare", {})
     stare["in_pozitie_la_decizie"] = {s: s in stare["pozitii"] for s in SIMBOLURI}
     for s in SIMBOLURI:
         poz = stare["pozitii"].get(s)
@@ -224,15 +276,105 @@ def decide(broker, acum: datetime, inchidere: datetime, stare: dict) -> list[dic
         except Exception as e:
             r["eroare"] = f"{type(e).__name__}: {e}"
         rezultate.append(r)
+    rezultate += parcheaza(broker, acum, stare, rezultate)
     for r in rezultate:
         jurnal(f"{zi}.jsonl", r)
     return rezultate
+
+
+def parcheaza(broker, acum: datetime, stare: dict, rezultate: list[dict]) -> list[dict]:
+    """Ordinele SGOV ale feliilor, dupa deciziile pe indice din aceeasi trecere."""
+    zi = acum.date().isoformat()
+    de_facut = {r["simbol"]: p for r in rezultate
+                if r.get("pas") == "decizie" and (p := decizie_parcare(r["simbol"], r, stare, zi))}
+    if not de_facut:
+        return []
+    baza = {"timestamp": acum.isoformat(), "zi": zi, "pas": "parcare", "instrument": PARCARE}
+    try:
+        pret = broker.pret_curent(PARCARE)
+        la_broker = broker.cantitate_la_broker(PARCARE)
+    except Exception as e:
+        return [{**baza, "simbol": s, "parte": p, "eroare": f"{type(e).__name__}: {e}"} for s, p in de_facut.items()]
+    ale_robotului = sum(p["qty"] for p in stare["parcare"].values())
+    rez = []
+    for s, parte in de_facut.items():
+        r = {**baza, "simbol": s, "parte": parte, "pret": pret}
+        try:
+            if parte == "sell" and la_broker < ale_robotului:
+                # nu vindem SGOV pe care brokerul nu-l are
+                r["alarma"] = f"broker are {la_broker} {PARCARE}, robotul crede {ale_robotului}"
+                rez.append(r)
+                continue
+            qty = int(stare["parcare"][s]["qty"]) if parte == "sell" else cantitate(pret)
+            if qty <= 0:
+                r["motiv"] = "cantitate zero"
+                rez.append(r)
+                continue
+            cid = f"rsi2-parc-{s}-{zi}-{parte}"
+            if broker.ordin(cid) is not None:                                  # repornire: deja trimis
+                r["ordin"] = {"cid": cid, "deja_trimis": True}
+            else:
+                r["ordin"] = {"cid": cid, "qty": qty, **broker.trimite(PARCARE, parte, qty, cid, "day")}
+            stare["in_asteptare_parcare"][s] = {"cid": cid, "parte": parte, "zi": zi, "pret_decizie": pret}
+        except Exception as e:
+            r["eroare"] = f"{type(e).__name__}: {e}"
+        rez.append(r)
+    return rez
+
+
+def verifica_parcare(broker, acum: datetime, stare: dict) -> list[dict]:
+    """Executiile SGOV de azi si dividendele teoretice (paper nu le plateste)."""
+    zi = acum.date().isoformat()
+    rez = []
+    for s, a in list(stare["in_asteptare_parcare"].items()):
+        o = broker.ordin(a["cid"])
+        r = {"timestamp": acum.isoformat(), "zi": zi, "simbol": s, "pas": "verificare_parcare", "ordin": o}
+        if o and o["status"] == "filled":
+            if a["parte"] == "buy":
+                stare["parcare"][s] = {"qty": o["filled_qty"], "pret_intrare": o["pret_mediu"],
+                                       "zi_intrare": a["zi"], "cid": a["cid"], "dividende_teoretice_usd": 0.0}
+            else:
+                p = stare["parcare"].pop(s, None)
+                if p:
+                    try:
+                        div = dividende_teoretice(broker.dividende(PARCARE, p["zi_intrare"], a["zi"]),
+                                                  p["qty"], p["zi_intrare"], a["zi"])
+                    except Exception as e:
+                        div = None
+                        r["eroare_dividende"] = f"{type(e).__name__}: {e}"
+                    castig_pret = round((o["pret_mediu"] - p["pret_intrare"]) * p["qty"], 2)
+                    lot = {"felie": s, "instrument": PARCARE, "zi_intrare": p["zi_intrare"], "zi_iesire": a["zi"],
+                           "qty": p["qty"], "pret_intrare": p["pret_intrare"], "pret_iesire": o["pret_mediu"],
+                           "castig_pret_usd": castig_pret, "dividende_teoretice_usd": div,
+                           "total_usd": None if div is None else round(castig_pret + div, 2)}
+                    jurnal("parcare.jsonl", lot)
+                    r["lot"] = lot
+            del stare["in_asteptare_parcare"][s]
+        elif o and o["status"] in ("canceled", "expired", "rejected"):
+            r["neexecutat"] = o["status"]
+            del stare["in_asteptare_parcare"][s]
+        rez.append(r)
+    if stare["parcare"]:
+        # dividendele acumulate pe loturile deschise, ca dashboard-ul sa le arate fara apeluri proprii
+        try:
+            start = min(p["zi_intrare"] for p in stare["parcare"].values())
+            lista = broker.dividende(PARCARE, start, zi)
+            for p in stare["parcare"].values():
+                p["dividende_teoretice_usd"] = dividende_teoretice(lista, p["qty"], p["zi_intrare"], zi)
+        except Exception as e:
+            rez.append({"timestamp": acum.isoformat(), "zi": zi, "pas": "verificare_parcare",
+                        "eroare_dividende": f"{type(e).__name__}: {e}"})
+    for r in rez:
+        jurnal(f"{zi}.jsonl", r)
+    return rez
 
 
 def verifica(broker, acum: datetime, stare: dict) -> list[dict]:
     """Pasul 2: executiile de azi, pozitiile si semnalul recalculat cu inchiderea oficiala."""
     zi = acum.date().isoformat()
     rezultate = []
+    stare.setdefault("parcare", {})
+    stare.setdefault("in_asteptare_parcare", {})
     for s in SIMBOLURI:
         r = {"timestamp": acum.isoformat(), "zi": zi, "simbol": s, "pas": "verificare"}
         asteptare = stare["in_asteptare"].get(s)
@@ -271,7 +413,7 @@ def verifica(broker, acum: datetime, stare: dict) -> list[dict]:
             r["eroare_semnal_oficial"] = f"{type(e).__name__}: {e}"
         rezultate.append(r)
         jurnal(f"{zi}.jsonl", r)
-    return rezultate
+    return rezultate + verifica_parcare(broker, acum, stare)
 
 
 def ce_de_facut(acum: datetime, sesiune, stare: dict) -> str | None:
@@ -309,10 +451,11 @@ def pas(broker, acum: datetime, sesiuni: dict) -> str | None:
         rez = verifica(broker, acum, stare)
         z["incercari_verificare"] = z.get("incercari_verificare", 0) + 1
         # reincercam daca un ordin inca nu s-a lamurit, dar nu la nesfarsit (~10 minute)
-        z["verificare"] = not stare["in_asteptare"] or z["incercari_verificare"] >= 30
-        if stare["in_asteptare"] and z["verificare"]:
+        nelamurite = {**stare["in_asteptare"], **{f"{PARCARE}/{s}": a for s, a in stare["in_asteptare_parcare"].items()}}
+        z["verificare"] = not nelamurite or z["incercari_verificare"] >= 30
+        if nelamurite and z["verificare"]:
             jurnal(f"{zi.isoformat()}.jsonl", {"timestamp": acum.isoformat(), "pas": "verificare",
-                                                "alarma": f"ordine nelamurite: {stare['in_asteptare']}"})
+                                                "alarma": f"ordine nelamurite: {nelamurite}"})
     scrie_stare(stare)
     for r in rez:
         print(json.dumps(r, ensure_ascii=False, default=str), flush=True)
@@ -321,7 +464,8 @@ def pas(broker, acum: datetime, sesiuni: dict) -> str | None:
 
 def bucla() -> None:
     broker = BrokerAlpaca()
-    print(f"ROBOT RSI2 pornit | PAPER | {', '.join(SIMBOLURI)} | {SUMA_PE_SIMBOL_USD} USD/simbol", flush=True)
+    print(f"ROBOT RSI2 pornit | PAPER | {', '.join(SIMBOLURI)} | {SUMA_PE_SIMBOL_USD} USD/simbol | "
+          f"bani nefolositi in {PARCARE}", flush=True)
     sesiuni = {}
     while True:
         try:
@@ -338,6 +482,7 @@ def afiseaza_stare() -> None:
     stare = citeste_stare()
     acum = datetime.now(NY)
     print(f"Pozitii robot: {stare['pozitii'] or 'niciuna'} | in asteptare: {stare['in_asteptare'] or 'nimic'}")
+    print(f"Parcare {PARCARE}: {stare['parcare'] or 'nimic'} | in asteptare: {stare['in_asteptare_parcare'] or 'nimic'}")
     for s in SIMBOLURI:
         istoric = broker.inchideri_zilnice(s, acum)
         istoric = istoric[[d < acum.date() for d in istoric.index]]

@@ -14,7 +14,8 @@ import pytest
 
 import robot_rsi2
 from analyst import NY
-from robot_rsi2 import SIMBOLURI, cantitate, ce_de_facut, decide, pas, semnal, verifica
+from robot_rsi2 import (PARCARE, SIMBOLURI, cantitate, ce_de_facut, decide, decizie_parcare, dividende_teoretice,
+                         pas, semnal, verifica)
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "cercetare"))
 from backtest_zilnic import h3_rsi2  # noqa: E402
@@ -120,6 +121,7 @@ def test_robotul_refuza_alt_cont_decat_paper(monkeypatch):
 
 ZI = date(2026, 11, 16)
 INCHIDERE = datetime(2026, 11, 16, 16, 0, tzinfo=NY)
+PRET_SGOV = 100.5                                                    # 10.000 // 100.5 = 99 bucati
 
 
 class BrokerFals:
@@ -130,6 +132,7 @@ class BrokerFals:
         self.la_broker = la_broker or {}
         self.ordine, self.trimise = {}, []
         self.azi = None                                                # bara zilnica a zilei curente
+        self.div, self.eroare_parcare = [], False
 
     def sesiune(self, zi):
         return None if zi.weekday() >= 5 else (datetime(zi.year, zi.month, zi.day, 9, 30, tzinfo=NY),
@@ -144,10 +147,17 @@ class BrokerFals:
         return pd.Series(valori, index=zile)
 
     def pret_curent(self, simbol):
+        if simbol == PARCARE:
+            if self.eroare_parcare:
+                raise ConnectionError("SGOV indisponibil")
+            return PRET_SGOV
         return self.pret[simbol]
 
     def cantitate_la_broker(self, simbol):
         return self.la_broker.get(simbol, 0.0)
+
+    def dividende(self, simbol, start, end):
+        return [d for d in self.div if start <= d["ex_date"] <= end]
 
     def trimite(self, simbol, parte, qty, cid, tif):
         self.trimise.append((simbol, parte, qty, cid, tif))
@@ -157,15 +167,20 @@ class BrokerFals:
     def ordin(self, cid):
         return self.ordine.get(cid)
 
-    def executa_toate(self, pret):
-        for o in self.ordine.values():
-            o.update(status="filled", filled_qty=None, pret_mediu=pret)
+    def executa_toate(self, pret, pret_parcare=PRET_SGOV):
         for (s, parte, qty, cid, tif) in self.trimise:
-            self.ordine[cid]["filled_qty"] = qty
+            self.ordine[cid].update(status="filled", filled_qty=qty,
+                                    pret_mediu=pret_parcare if s == PARCARE else pret)
+
+    def index(self):
+        return [t for t in self.trimise if t[0] != PARCARE]
+
+    def parcare(self):
+        return [t for t in self.trimise if t[0] == PARCARE]
 
 
 def stare_goala():
-    return {"pozitii": {}, "in_asteptare": {}, "zile": {}}
+    return {"pozitii": {}, "in_asteptare": {}, "zile": {}, "parcare": {}, "in_asteptare_parcare": {}}
 
 
 def test_decizia_trimite_ordine_la_inchidere_cu_10000_usd():
@@ -197,10 +212,13 @@ def test_pozitie_disparuta_la_broker_blocheaza_simbolul():
     st = stare_goala()
     st["pozitii"] = {s: {"qty": 81, "pret_intrare": 120.0, "zi_intrare": "2026-11-12", "cid": "x"} for s in SIMBOLURI}
     b.pret = {s: 131.0 for s in SIMBOLURI}                           # peste SMA5 -> ar vinde
-    rez = {r["simbol"]: r for r in decide(b, datetime(2026, 11, 16, 15, 44, tzinfo=NY), INCHIDERE, st)}
+    rez = {r["simbol"]: r for r in decide(b, datetime(2026, 11, 16, 15, 44, tzinfo=NY), INCHIDERE, st)
+           if r["pas"] == "decizie"}
     assert "alarma" in rez["SPY"] and rez["SPY"]["actiune"] == "nimic"
     assert rez["QQQ"]["actiune"] == "vinde"
-    assert [t[0] for t in b.trimise] == ["QQQ"]
+    assert [t[0] for t in b.index()] == ["QQQ"]
+    # felia SPY e blocata (alarma), deci nici parcarea ei nu se atinge
+    assert [t[3] for t in b.parcare()] == ["rsi2-parc-QQQ-2026-11-16-buy"]
 
 
 def test_ciclu_complet_cumparare_apoi_vanzare_cu_profit(jurnal_temporar):
@@ -216,10 +234,13 @@ def test_ciclu_complet_cumparare_apoi_vanzare_cu_profit(jurnal_temporar):
     b2 = BrokerFals(la_broker={"SPY": 81, "QQQ": 81})
     b2.pret = {s: 131.0 for s in SIMBOLURI}
     decide(b2, datetime(2026, 11, 17, 15, 44, tzinfo=NY), datetime(2026, 11, 17, 16, 0, tzinfo=NY), st)
-    assert [(t[0], t[1], t[2]) for t in b2.trimise] == [("SPY", "sell", 81), ("QQQ", "sell", 81)]
+    assert [(t[0], t[1], t[2]) for t in b2.index()] == [("SPY", "sell", 81), ("QQQ", "sell", 81)]
+    assert [(t[0], t[1], t[2]) for t in b2.parcare()] == [(PARCARE, "buy", 99), (PARCARE, "buy", 99)]
     b2.executa_toate(131.0)
     verifica(b2, datetime(2026, 11, 17, 16, 20, tzinfo=NY), st)
     assert st["pozitii"] == {}
+    assert {s: p["qty"] for s, p in st["parcare"].items()} == {"SPY": 99, "QQQ": 99}
+    assert st["in_asteptare_parcare"] == {}
     tranzactii = [json.loads(l) for l in (jurnal_temporar / "tranzactii.jsonl").read_text().splitlines()]
     assert len(tranzactii) == 2
     assert tranzactii[0]["profit_usd"] == pytest.approx((131.0 - 122.5) * 81)
@@ -277,3 +298,124 @@ def test_o_zi_intreaga_prin_bucla(jurnal_temporar):
     assert pas(b, datetime(2026, 11, 16, 16, 21, tzinfo=NY), sesiuni) is None
     assert robot_rsi2.citeste_stare()["pozitii"]["SPY"]["qty"] == 81
     assert pas(b, datetime(2026, 11, 14, 15, 44, tzinfo=NY), {}) is None           # sambata
+
+
+# ---------------------------------------------------------------- parcarea banilor nefolositi in SGOV
+
+ACUM = datetime(2026, 11, 16, 15, 44, tzinfo=NY)
+
+
+def fara_semnal():
+    """Broker fals in care niciun indice nu da semnal (pret peste SMA5, sub prag de cumparare)."""
+    b = BrokerFals()
+    b.pret = {s: 129.0 for s in SIMBOLURI}
+    return b
+
+
+def test_prima_zi_parcheaza_ambele_felii_fara_pozitie():
+    b, st = fara_semnal(), stare_goala()
+    rez = decide(b, ACUM, INCHIDERE, st)
+    assert b.index() == []
+    assert [(t[1], t[2], t[3]) for t in b.parcare()] == [("buy", 99, "rsi2-parc-SPY-2026-11-16-buy"),
+                                                       ("buy", 99, "rsi2-parc-QQQ-2026-11-16-buy")]
+    assert set(st["in_asteptare_parcare"]) == {"SPY", "QQQ"}
+    assert not any("eroare" in r for r in rez)
+
+
+def test_felie_deja_parcata_nu_se_parcheaza_din_nou():
+    b, st = fara_semnal(), stare_goala()
+    st["parcare"] = {s: {"qty": 99, "pret_intrare": 100.4, "zi_intrare": "2026-11-10"} for s in SIMBOLURI}
+    decide(b, ACUM, INCHIDERE, st)
+    assert b.trimise == []
+
+
+def test_cumpararea_indicelui_scoate_felia_din_sgov():
+    b, st = BrokerFals(la_broker={PARCARE: 198}), stare_goala()
+    st["parcare"] = {s: {"qty": 99, "pret_intrare": 100.4, "zi_intrare": "2026-11-10"} for s in SIMBOLURI}
+    decide(b, ACUM, INCHIDERE, st)
+    assert [(t[0], t[1]) for t in b.index()] == [("SPY", "buy"), ("QQQ", "buy")]
+    assert [(t[1], t[2]) for t in b.parcare()] == [("sell", 99), ("sell", 99)]
+
+
+def test_nu_vinde_sgov_pe_care_brokerul_nu_il_are_dar_indicele_tot_se_cumpara():
+    b, st = BrokerFals(la_broker={PARCARE: 50}), stare_goala()
+    st["parcare"] = {s: {"qty": 99, "pret_intrare": 100.4, "zi_intrare": "2026-11-10"} for s in SIMBOLURI}
+    rez = decide(b, ACUM, INCHIDERE, st)
+    assert len(b.index()) == 2 and b.parcare() == []
+    assert all("alarma" in r for r in rez if r["pas"] == "parcare")
+
+
+def test_eroare_la_parcare_nu_blocheaza_indicele_si_reincercarea_nu_dubleaza():
+    b, st = BrokerFals(la_broker={PARCARE: 198}), stare_goala()
+    st["parcare"] = {s: {"qty": 99, "pret_intrare": 100.4, "zi_intrare": "2026-11-10"} for s in SIMBOLURI}
+    b.eroare_parcare = True
+    rez = decide(b, ACUM, INCHIDERE, st)
+    assert len(b.index()) == 2 and b.parcare() == []
+    assert any("eroare" in r for r in rez)                          # decizia se va reincerca
+    b.eroare_parcare = False
+    decide(b, datetime(2026, 11, 16, 15, 45, tzinfo=NY), INCHIDERE, st)
+    assert len(b.index()) == 2                                       # indicele nu s-a retrimis
+    assert len(b.parcare()) == 2
+
+
+def test_decizie_parcare_cazuri():
+    zi = "2026-11-16"
+    baza = stare_goala()
+    assert decizie_parcare("SPY", {"actiune": "nimic"}, baza, zi) == "buy"
+    in_poz = {**stare_goala(), "pozitii": {"SPY": {"qty": 1}}}
+    assert decizie_parcare("SPY", {"actiune": "nimic"}, in_poz, zi) is None
+    vechi = {**stare_goala(), "in_asteptare": {"SPY": {"parte": "buy", "zi": "2026-11-13"}}}
+    assert decizie_parcare("SPY", {"actiune": "nimic"}, vechi, zi) is None
+    assert decizie_parcare("SPY", {"actiune": "nimic", "eroare": "x"}, baza, zi) is None
+    pending = {**stare_goala(), "in_asteptare_parcare": {"SPY": {}}}
+    assert decizie_parcare("SPY", {"actiune": "nimic"}, pending, zi) is None
+
+
+def test_dividende_teoretice_numara_ex_date_din_intervalul_detinerii():
+    div = [{"ex_date": "2026-10-01", "rate": 0.30}, {"ex_date": "2026-11-02", "rate": 0.31},
+           {"ex_date": "2026-11-16", "rate": 0.29}, {"ex_date": "2026-12-01", "rate": 0.30}]
+    # cumparat pe 1 oct (dupa ex-date) -> nu primeste dividendul din 1 oct; vandut pe 16 nov -> il primeste
+    assert dividende_teoretice(div, 100, "2026-10-01", "2026-11-16") == pytest.approx(60.0)
+    assert dividende_teoretice(div, 100, "2026-11-03", "2026-11-15") == 0.0
+
+
+def test_iesirea_din_parcare_jurnalizeaza_pretul_si_dividendele(jurnal_temporar):
+    b, st = BrokerFals(la_broker={PARCARE: 198}), stare_goala()
+    st["parcare"] = {s: {"qty": 99, "pret_intrare": 100.2, "zi_intrare": "2026-10-15"} for s in SIMBOLURI}
+    b.div = [{"ex_date": "2026-11-02", "rate": 0.30}]
+    decide(b, ACUM, INCHIDERE, st)
+    b.executa_toate(122.5, pret_parcare=100.4)
+    verifica(b, datetime(2026, 11, 16, 16, 20, tzinfo=NY), st)
+    assert st["parcare"] == {} and st["in_asteptare_parcare"] == {}
+    loturi = [json.loads(l) for l in (jurnal_temporar / "parcare.jsonl").read_text().splitlines()]
+    assert len(loturi) == 2
+    assert loturi[0]["castig_pret_usd"] == pytest.approx(0.2 * 99)
+    assert loturi[0]["dividende_teoretice_usd"] == pytest.approx(0.30 * 99)
+    assert loturi[0]["total_usd"] == pytest.approx(0.5 * 99)
+
+
+def test_dividendele_acumulate_pe_lotul_deschis_se_actualizeaza_la_verificare():
+    b, st = fara_semnal(), stare_goala()
+    st["parcare"] = {s: {"qty": 99, "pret_intrare": 100.2, "zi_intrare": "2026-10-15",
+                         "dividende_teoretice_usd": 0.0} for s in SIMBOLURI}
+    b.div = [{"ex_date": "2026-11-02", "rate": 0.30}]
+    verifica(b, datetime(2026, 11, 16, 16, 20, tzinfo=NY), st)
+    assert st["parcare"]["SPY"]["dividende_teoretice_usd"] == pytest.approx(29.7)
+
+
+def test_starea_veche_fara_parcare_se_citeste(jurnal_temporar):
+    (jurnal_temporar / "stare.json").write_text(json.dumps({"pozitii": {}, "in_asteptare": {}, "zile": {}}))
+    st = robot_rsi2.citeste_stare()
+    assert st["parcare"] == {} and st["in_asteptare_parcare"] == {}
+
+
+def test_o_zi_intreaga_asteapta_si_ordinele_sgov(jurnal_temporar):
+    b, sesiuni = fara_semnal(), {}
+    assert pas(b, ACUM, sesiuni) == "decizie"
+    assert pas(b, datetime(2026, 11, 16, 16, 20, tzinfo=NY), sesiuni) == "verificare"
+    # SGOV inca neexecutat -> verificarea se reia
+    assert pas(b, datetime(2026, 11, 16, 16, 21, tzinfo=NY), sesiuni) == "verificare"
+    b.executa_toate(129.0)
+    assert pas(b, datetime(2026, 11, 16, 16, 22, tzinfo=NY), sesiuni) == "verificare"
+    assert pas(b, datetime(2026, 11, 16, 16, 23, tzinfo=NY), sesiuni) is None
+    assert set(robot_rsi2.citeste_stare()["parcare"]) == {"SPY", "QQQ"}

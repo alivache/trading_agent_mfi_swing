@@ -178,6 +178,21 @@ def test_pagina_robot_cu_decizii_si_tranzactii(jurnale, client, tmp_path, monkey
     assert "cumpara" in html and "6.2" in html and "filled @ 740.50" in html
     assert "+98.00 $" in html and "1 câștigătoare" in html
     assert "740.50" in html                                     # pozitia deschisa
+    assert "+0.00 $" in html                                    # starea veche, fara parcare: nu crapa
+
+
+def test_pagina_robot_cu_parcare_sgov(jurnale, client, tmp_path, monkeypatch):
+    robot = tmp_path / "robot"
+    monkeypatch.setattr(dashboard_gap, "DIR_ROBOT", str(robot))
+    scrie(robot, "parcare.jsonl", [{"felie": "SPY", "instrument": "SGOV", "zi_intrare": "2026-12-01",
+                                    "zi_iesire": "2026-12-10", "qty": 99, "pret_intrare": 100.2, "pret_iesire": 100.3,
+                                    "castig_pret_usd": 9.9, "dividende_teoretice_usd": 0.0, "total_usd": 9.9}])
+    (robot / "stare.json").write_text(json.dumps({
+        "pozitii": {}, "in_asteptare": {}, "zile": {}, "in_asteptare_parcare": {},
+        "parcare": {"QQQ": {"qty": 99, "pret_intrare": 100.1, "zi_intrare": "2026-11-20",
+                            "dividende_teoretice_usd": 29.7}}}), encoding="utf-8")
+    html = client.get("/robot").get_data(as_text=True)
+    assert "Parcare în SGOV" in html and "+39.60 $" in html and "29.70 $" in html
 
 
 def test_api_stare(jurnale, client):

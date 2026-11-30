@@ -186,7 +186,13 @@ def date_robot() -> dict:
             decizii.append({"zi": zi, "simbol": s, **d})
     tranzactii = citeste_jsonl(os.path.join(DIR_ROBOT, "tranzactii.jsonl"))
     profit = round(sum(t["profit_usd"] for t in tranzactii), 2)
+    stare.setdefault("parcare", {})
+    loturi = citeste_jsonl(os.path.join(DIR_ROBOT, "parcare.jsonl"))
+    # inchise (pret + dividende teoretice) plus dividendele acumulate pe loturile deschise
+    parcare_total = round(sum((l.get("total_usd") or l.get("castig_pret_usd") or 0) for l in loturi)
+                          + sum(p.get("dividende_teoretice_usd") or 0 for p in stare["parcare"].values()), 2)
     return {"stare": stare, "decizii": decizii, "tranzactii": list(reversed(tranzactii)),
+            "loturi_parcare": list(reversed(loturi)), "parcare_total": parcare_total,
             "profit_total": profit, "castigatoare": sum(1 for t in tranzactii if t["profit_usd"] > 0),
             "serviciu": stare_serviciu("robot-rsi2")}
 
@@ -271,7 +277,7 @@ PAGINA = """<!DOCTYPE html>
   <div class="banda">
     <b>Robot RSI2 pe SPY și QQQ — doar paper.</b>
     Serviciul <code>robot-rsi2</code>: <b class="{{ 'verde' if r.serviciu == 'active' else 'rosu' }}">{{ r.serviciu }}</b>
-    · decizie zilnică la 15:44 ET (22:44 ora RO), ordin market imediat (din 18 nov; paper nu execută ordinele la închidere) · 10.000 USD/simbol · fără stop
+    · decizie zilnică la 15:44 ET (22:44 ora RO), ordin market imediat (din 18 nov; paper nu execută ordinele la închidere) · 10.000 USD/simbol · fără stop · cash nefolosit în SGOV (din 1 dec 2026)
   </div>
   <div class="carduri">
     <div class="card"><div class="eticheta">Poziții deschise</div><div class="valoare">{{ r.stare.pozitii|length }}</div></div>
@@ -280,7 +286,25 @@ PAGINA = """<!DOCTYPE html>
     <div class="card"><div class="eticheta">Profit realizat</div>
       <div class="valoare {{ 'verde' if r.profit_total > 0 else ('rosu' if r.profit_total < 0 else '') }}">{{ "%+.2f"|format(r.profit_total) }} $</div></div>
     <div class="card"><div class="eticheta">Ordine în așteptare</div><div class="valoare">{{ r.stare.in_asteptare|length }}</div></div>
+    <div class="card"><div class="eticheta">Parcare SGOV (cash nefolosit)</div>
+      <div class="valoare {{ 'verde' if r.parcare_total > 0 else ('rosu' if r.parcare_total < 0 else '') }}">{{ "%+.2f"|format(r.parcare_total) }} $</div>
+      <div class="detaliu">{{ r.stare.parcare|length }} felii parcate · dividende calculate separat</div></div>
   </div>
+
+  {% if r.stare.parcare %}
+  <h2>Parcare în SGOV</h2>
+  <div class="tabel-box"><table>
+    <thead><tr><th>Felie</th><th class="num">Cantitate SGOV</th><th class="num">Preț intrare</th><th>Parcat pe</th>
+      <th class="num">Dividende teoretice până azi</th></tr></thead>
+    <tbody>{% for s, p in r.stare.parcare.items() %}
+      <tr><td><b>{{ s }}</b></td><td class="num">{{ p.qty|int }}</td><td class="num">{{ "%.2f"|format(p.pret_intrare) }}</td>
+        <td>{{ p.zi_intrare }}</td><td class="num">{{ "%.2f"|format(p.dividende_teoretice_usd or 0) }} $</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+  <div class="nota">Banii unei felii stau în SGOV (titluri de stat SUA 0–3 luni) cât timp felia nu e în SPY/QQQ.
+    Contul paper Alpaca nu plătește dividende, deci dobânda (dividendul lunar al SGOV) e calculată de robot din
+    datele de dividende Alpaca și adunată separat.</div>
+  {% endif %}
 
   {% if r.stare.pozitii %}
   <h2>Poziții</h2>
