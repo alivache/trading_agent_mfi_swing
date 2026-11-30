@@ -169,6 +169,59 @@ Levierul de 4× pe paper e posibil. Pe bani reali, tranzacționarea intraday cer
 (istoric 25.000 USD în cont; de verificat regula în vigoare). Execuția presupune ordine market
 la fiecare jumătate de oră, fără impact pe preț (corect la sume mici pe SPY).
 
+## H7 — Regula H3 (RSI2) pe cele mai tranzacționate 100 de acțiuni (adăugat 30 noiembrie 2026, înainte de rulare)
+
+Motivat de faptul că H3 e singura ipoteză care a trecut. Pe acțiuni individuale sunt mult mai multe
+tranzacții decât pe SPY/QQQ, deci testul are putere mai mare. Nu am rulat regula pe acțiuni înainte.
+Cadrul comun de sus se aplică (date SIP ajustate complet, cost 0,05% pe sens, cash = 0%),
+cu verificarea extinsă până la 27 noiembrie 2026.
+
+### Universul (fără părtinirea supraviețuitorilor)
+
+Alpaca nu are componența istorică a S&P 100. Lista de azi ar conține doar firmele care au
+supraviețuit, așa că folosesc un echivalent reconstruit lună de lună:
+
+- Pornesc de la toate acțiunile obișnuite NYSE/NASDAQ/AMEX, **active și delistate**: lista și
+  filtrul din H4 (`cercetare/cache/h4/univers.json`, `e_actiune_obisnuita`).
+- În ultima zi de bursă a fiecărei luni, folosind doar date până în acea zi inclusiv, păstrez
+  primele **100** după valoarea medie tranzacționată pe 60 de zile (închidere × volum). Condiții:
+  închidere ≥ 5 USD și cel puțin 200 de bare fără o pauză mai mare de 10 zile calendaristice
+  (pauza poate însemna că simbolul a fost refolosit de altă firmă). Cele 100 pot primi intrări noi
+  în luna următoare. O poziție deja deschisă se închide după regulă, chiar dacă acțiunea iese din
+  univers.
+- Limită declarată: criteriul e lichiditatea, nu capitalizarea. Intră și ADR-uri și acțiuni foarte
+  tranzacționate, fără să fie neapărat mari (de ex. „meme”). Nu e S&P 100 exact.
+
+### Regula (H3 neschimbată, pe fiecare acțiune)
+
+- Cumpăr la închidere când RSI Wilder(2) < 10 și închiderea > SMA200. Vând la închidere când
+  închiderea > SMA5. Prețuri ajustate complet (split + dividende).
+- **Portofoliul:** maxim **10** poziții, fiecare de 10% din capitalul de la închiderea zilei de
+  intrare. Dacă într-o zi sunt mai multe semnale decât locuri libere, intră cele cu RSI(2) cel mai
+  mic (la egalitate, ordine alfabetică). O acțiune deja deținută nu se mai cumpără o dată.
+  Restul banilor stă în cash (0%).
+- **Delistare sau pauză în date:** poziția se închide la ultima închidere disponibilă. Limită
+  declarată: o prăbușire de după ultima bară nu se vede.
+
+### Perioade
+
+Calibrare 2016–2021 (doar verificare de bun-simț). **Verificare 1 ianuarie 2022 – 27 noiembrie 2026
+(decide).**
+
+### Trece dacă, în perioada de verificare, pentru portofoliu:
+
+1. alfa din regresia randamentului zilnic al portofoliului pe randamentul zilnic SPY > 0 cu
+   **t > 2**; **și**
+2. Sharpe-ul portofoliului ≥ Sharpe-ul cumpărării și păstrării SPY; **și**
+3. câștigul mediu pe tranzacție după costuri > 0.
+
+### Raportat, nu decide
+
+Toate semnalele fără limită de locuri (n, medie, t pe tranzacție); variantele cu 5 și 20 de
+locuri; intrare și ieșire la deschiderea zilei următoare în loc de închidere (robotul real nu
+prinde închiderea exactă); rezultatul pe fiecare an; expunerea medie; câte tranzacții sunt în
+acțiuni delistate între timp; corelația cu robotul RSI2 de pe SPY/QQQ.
+
 ## Ce urmează după rezultate
 
 - Ce nu trece criteriul **nu** se construiește, oricât de aproape ar fi.
