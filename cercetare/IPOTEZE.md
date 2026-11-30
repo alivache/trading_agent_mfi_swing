@@ -95,6 +95,80 @@ rămâne cel de sus.
   deschise simultan pe SPY + QQQ + simbolurile care trec (contează pentru capitalul de paper,
   ~97.000 USD la 10.000 pe simbol).
 
+## H6 — Momentum intraday pe SPY („Noise Area”) (adăugat 30 noiembrie 2026, înainte de rulare)
+
+Sursa: Zarattini, Aziz, Barbon, *Beat the Market: An Effective Intraday Momentum Strategy for
+S&P500 ETF (SPY)*, prima versiune 10 mai 2024 (date IQFeed mai 2007 – aprilie 2024), versiunea
+din 3 februarie 2025. Raportat în articol, după costuri: 19,6%/an, Sharpe 1,33, cădere maximă 25%,
+12 bp/zi cu t = 5,34 pe 2.620 de zile. Nu am rulat nimic pe SPY intraday înainte de a scrie asta.
+Cadrul comun de sus **nu** se aplică la perioade și costuri; tot ce diferă e scris aici.
+
+### Regula (versiunea finală din articol, „Curr.Band + VWAP, Dyn.”; parametrii lor, neschimbați)
+
+Bare SIP de 1 minut, neajustate, doar sesiunea normală. Bara Alpaca e etichetată cu ora de
+început, deci „prețul la ora T” = închiderea barei care începe la T − 1 minut.
+
+1. **Mișcarea de la deschidere:** pentru fiecare zi *d* și oră T,
+   `mișcare(d, T) = |preț(d, T) / deschidere(d) − 1|`, unde deschiderea = deschiderea barei de 9:30.
+2. **σ(t, T)** = media mișcării la ora T pe ultimele **14** zile de bursă dinaintea zilei *t* care au
+   bară la ora T (în zilele scurte lipsesc orele de după 13:00). Fără cel puțin 10 valori → nu se
+   tranzacționează la ora aceea.
+3. **Benzile:** `sus = max(deschidere_t, închidere_{t−1}) × (1 + σ)`,
+   `jos = min(deschidere_t, închidere_{t−1}) × (1 − σ)`; multiplicator de volatilitate = 1.
+   Închiderea_{t−1} = închiderea ultimei bare a sesiunii anterioare.
+4. **VWAP** al zilei, din barele de la 9:30 până la T (Σ vw·v / Σ v, doar ore normale).
+5. **Decizia, doar la HH:00 și HH:30, de la 10:00 până la 15:30** (în zilele scurte, până la
+   ultima jumătate de oră dinaintea închiderii). Folosește prețul la ora T:
+   - long dacă preț > max(sus, VWAP);
+   - short dacă preț < min(jos, VWAP);
+   - altfel fără poziție (asta e și stopul: un long ținut dispare când prețul nu mai e peste
+     max(sus, VWAP), iar trecerea direct în banda opusă îl inversează).
+6. **Execuția** la deschiderea barei de la ora T (un ordin market trimis imediat după T).
+   **Tot se închide** la închiderea ultimei bare a sesiunii. Nimic peste noapte.
+7. **Mărimea:** acțiuni = ⌊ capital_{t−1} × min(4, 2% / σ_SPY) / deschidere_t ⌋, fixă toată ziua;
+   σ_SPY = abaterea standard (n − 1) a ultimelor 14 randamente zilnice închidere-la-închidere.
+   Capital inițial 100.000 USD, cu reinvestire.
+
+### Perioade
+
+- **Reproducere** (verifică doar codul, nu decide): 1 februarie 2016 – 30 aprilie 2024, în
+  eșantionul articolului. Comparăm randamentele lunare cu tabelul lunar din anexa articolului
+  (Q4/Q24). **Codul e considerat corect dacă corelația lunară ≥ 0,8.** Dacă nu e, caut greșeli
+  de implementare față de textul articolului: nu schimb parametri, iar fiecare corectură se
+  notează aici. **Perioada de verificare nu se rulează până nu trece reproducerea** (scriptul o
+  calculează doar cu un flag separat).
+- **Verificare (decide):** 1 mai 2024 – 27 noiembrie 2026, adică doar după publicare (~650 de zile).
+
+### Costuri
+
+- **Decisiv:** 0,01 USD pe acțiune pe sens (spread plus taxe la Alpaca; ~2× ce folosește articolul).
+- Raportat: costul din articol (0,0035 + 0,001 USD pe acțiune pe sens) și 0,02 USD pe acțiune pe sens.
+
+### Trece dacă, în perioada de verificare, cu costul decisiv:
+
+1. randamentul zilnic mediu al capitalului > 0 cu **t > 2**; **și**
+2. alfa din regresia randamentului zilnic pe randamentul zilnic SPY > 0 cu **t > 2**
+   (lecția din v3: să nu fie beta deghizat); **și**
+3. căderea maximă ≤ 25% (cât raportează articolul pe 17 ani).
+
+**Putere declarată:** cu deviația zilnică din articol (~1,15%), pe ~650 de zile, un avantaj
+neschimbat (12 bp/zi) dă t ≈ 2,7, deci ~75% șanse să treacă. Un avantaj înjumătățit după
+publicare (tipic, McLean & Pontiff) dă t ≈ 1,3, deci ~25% șanse. Un „nu trece” nu dovedește că
+avantajul e zero. Totuși, regula rămâne: nu se construiește.
+
+### Raportat, nu decide
+
+Varianta fără levier (100% din capital); cele două costuri alternative; partea long și partea
+short separat; rezultatul pe fiecare an; reproducerea 2016–2024 (randamente, Sharpe, cădere);
+aceleași reguli pe QQQ (doar explorare: articolul spune că merge și pe Nasdaq, deci nu e un test
+independent); zilele cu date lipsă.
+
+### Limitări declarate
+
+Levierul de 4× pe paper e posibil. Pe bani reali, tranzacționarea intraday cere regula PDT
+(istoric 25.000 USD în cont; de verificat regula în vigoare). Execuția presupune ordine market
+la fiecare jumătate de oră, fără impact pe preț (corect la sume mici pe SPY).
+
 ## Ce urmează după rezultate
 
 - Ce nu trece criteriul **nu** se construiește, oricât de aproape ar fi.
